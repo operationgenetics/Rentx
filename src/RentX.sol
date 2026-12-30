@@ -59,6 +59,9 @@ contract RentX {
         uint256 minCreditScore;    // 0 = no minimum
         bool active;
         string metadataURI;        // off-chain listing details (IPFS/https)
+        string country;            // "US" only
+        string stateCode;          // e.g. "CA"
+        string city;
     }
 
     struct Rental {
@@ -337,10 +340,13 @@ contract RentX {
         uint256 minCreditScore,
         string calldata metadataURI,
         string[] calldata photoCids,
+        string calldata stateCode,
+        string calldata city,
         bool enableLockbox,
         string calldata initialLockboxCode
     ) external returns (uint256 listingId) {
         if (rentPerPeriod == 0 || deposit == 0) revert InvalidAmount();
+        _validateUSLocation(stateCode, city);
         listingId = ++listingCount;
         listings[listingId] = Listing({
             landlord: msg.sender,
@@ -349,7 +355,10 @@ contract RentX {
             periodSeconds: MONTH_SECONDS, // month-to-month only
             minCreditScore: minCreditScore,
             active: true,
-            metadataURI: metadataURI
+            metadataURI: metadataURI,
+            country: "US",
+            stateCode: stateCode,
+            city: city
         });
         for (uint256 i = 0; i < photoCids.length; i++) {
             if (bytes(photoCids[i]).length == 0 || bytes(photoCids[i]).length > 128) revert InvalidAmount();
@@ -413,6 +422,35 @@ contract RentX {
         if (bytes(ipfsCid).length == 0 || bytes(ipfsCid).length > 128) revert InvalidAmount();
         _listingPhotos[listingId].push(ipfsCid);
         emit ListingPhotoAdded(listingId, ipfsCid);
+    }
+
+    /// @notice Landlord updates listing location (USA only).
+    function setListingLocation(uint256 listingId, string calldata stateCode, string calldata city) external {
+        Listing storage l = listings[listingId];
+        if (l.landlord == address(0)) revert NotFound();
+        if (msg.sender != l.landlord) revert NotLandlord();
+        _validateUSLocation(stateCode, city);
+        l.country = "US";
+        l.stateCode = stateCode;
+        l.city = city;
+    }
+
+    function _validateUSLocation(string calldata stateCode, string calldata city) internal pure {
+        bytes memory s = bytes(stateCode);
+        bytes memory c = bytes(city);
+        if (s.length != 2) revert InvalidAmount();
+        if (c.length == 0 || c.length > 64) revert InvalidAmount();
+        // uppercase A-Z check
+        for (uint256 i=0;i<2;i++){
+            bytes1 ch = s[i];
+            if (ch < 0x41 || ch > 0x5A) revert InvalidAmount();
+        }
+        // basic printable check for city (letters, space, hyphen, period, apostrophe)
+        for (uint256 i=0;i<c.length;i++){
+            bytes1 ch = c[i];
+            bool ok = (ch >= 0x41 && ch <= 0x5A) || (ch >= 0x61 && ch <= 0x7A) || (ch >= 0x30 && ch <= 0x39) || ch == 0x20 || ch == 0x2D || ch == 0x2E || ch == 0x27;
+            if (!ok) revert InvalidAmount();
+        }
     }
 
     function listingPhotoCount(uint256 listingId) external view returns (uint256) {

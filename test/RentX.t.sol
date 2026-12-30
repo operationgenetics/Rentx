@@ -69,12 +69,12 @@ contract RentXTest is Test {
         string[] memory photos = new string[](1);
         photos[0] = "ipfs://photo1";
         vm.prank(landlord);
-        return rx.createListing(100e18, 200e18, 500, "ipfs://meta", photos, true, "1234");
+        return rx.createListing(100e18, 200e18, 500, "ipfs://meta", photos, "CA", "Los Angeles", true, "1234");
     }
 
     function test_createListing_monthToMonth() public {
         uint256 id = _createListing();
-        (address ll,uint256 rent,uint256 dep,uint256 period,uint256 minScore,bool active,) = rx.listings(id);
+        (address ll,uint256 rent,uint256 dep,uint256 period,uint256 minScore,bool active,,,,) = rx.listings(id);
         assertEq(ll, landlord);
         assertEq(rent, 100e18);
         assertEq(dep, 200e18);
@@ -184,7 +184,7 @@ contract RentXPQCTest is Test {
     function _createListing() internal returns(uint256) {
         string[] memory photos = new string[](0);
         vm.prank(landlord);
-        return rx.createListing(100e18, 200e18, 0, "ipfs://meta", photos, false, "");
+        return rx.createListing(100e18, 200e18, 0, "ipfs://meta", photos, "TX", "Austin", false, "");
     }
 
     function test_pqc_genericVerify_passes() public {
@@ -257,14 +257,14 @@ contract RentXJurorDepositTest is Test {
     function _createListing() internal returns(uint256) {
         string[] memory photos = new string[](0);
         vm.prank(landlord);
-        return rx.createListing(100e18, 200e18, 0, "ipfs://meta", photos, false, "");
+        return rx.createListing(100e18, 200e18, 0, "ipfs://meta", photos, "TX", "Austin", false, "");
     }
 
     function test_landlordCanSetMonthlyRentOBS() public {
         uint256 id = _createListing();
         vm.prank(landlord);
         rx.setMonthlyRentOBS(id, 150e18);
-        (,uint256 rent,,uint256 period,,,) = rx.listings(id);
+        (,uint256 rent,,uint256 period,,,,,,) = rx.listings(id);
         assertEq(rent, 150e18);
         assertEq(period, 30 days);
     }
@@ -301,5 +301,22 @@ contract RentXJurorDepositTest is Test {
         assertEq(uint(status), uint(RentX.Status.Resolved));
         // landlord got deposit
         assertEq(MockOBS(0xD3D049BcD4db4203F6c632c6c87D4cE28AF0DD6c).balanceOf(landlord), 100e18 + 200e18);
+    }
+
+    function test_locationUSAOnlyAndSettable() public {
+        uint256 id = _createListing();
+        (,,,,,,, string memory country, string memory stateCode, string memory city) = rx.listings(id);
+        assertEq(country, "US");
+        assertEq(stateCode, "TX");
+        assertEq(city, "Austin");
+        vm.prank(landlord);
+        rx.setListingLocation(id, "NY", "New York");
+        (,,,,,,, country, stateCode, city) = rx.listings(id);
+        assertEq(stateCode, "NY");
+        assertEq(city, "New York");
+        string[] memory photos = new string[](0);
+        vm.prank(landlord);
+        vm.expectRevert();
+        rx.createListing(100e18, 200e18, 0, "ipfs://meta", photos, "U1", "Austin", false, "");
     }
 }
