@@ -216,14 +216,11 @@ contract RentX {
         return accumulated - rewardDebt[user];
     }
 
-    /// @notice Rough APR estimate based on total fees collected vs current stake.
-    /// @dev Variable: depends on rent volume and staked OBS. Returns bps (10000 = 100%).
+    /// @notice Rough variable APR estimate based on total fees collected vs current stake.
+    /// @dev 2% rent fee goes to juror pot for stakers (staker-jurors). Returns bps (10000 = 100%).
     function stakingAprBps() external view returns (uint256) {
         if (totalStaked == 0) return 0;
-        // annualized naive estimate: (staker-share fees collected so far / totalStaked) * 10000
-        // In production you'd use time-windowed accounting.
-        uint256 stakerFees = totalFeesCollected / 2; // 50% to stakers
-        return (stakerFees * BPS) / totalStaked;
+        return (totalFeesCollected * BPS) / totalStaked;
     }
 
     function stakeOBS(uint256 amount) external {
@@ -372,20 +369,13 @@ contract RentX {
         });
 
         _pullOBS(msg.sender, total);
-        // distribute fee: 50% juror pool, 50% staker rewards
+        // 2% fee goes to juror pot for stakers (staker-jurors)
         totalFeesCollected += fee;
-        uint256 jurorPart = fee / 2;
-        uint256 stakerPart = fee - jurorPart;
-        jurorRewardPool += jurorPart;
-        if (totalStaked > 0 && stakerPart > 0) {
-            accRewardPerShare += (stakerPart * 1e18) / totalStaked;
-        } else {
-            jurorRewardPool += stakerPart;
-        }
+        jurorRewardPool += fee;
         _pushOBS(l.landlord, totalRent);
         emit RentalStarted(rentalId, listingId, msg.sender, block.timestamp, rentals[rentalId].endTime, l.deposit);
         emit RentPaid(rentalId, msg.sender, totalRent, periods);
-        emit FeeCollected(rentalId, fee, jurorPart, stakerPart);
+        emit FeeCollected(rentalId, fee, fee, 0);
     }
 
     function payRent(uint256 rentalId, uint256 periods, bytes calldata pqcSignature) external {
@@ -400,19 +390,12 @@ contract RentX {
         r.endTime += (listings[r.listingId].periodSeconds * periods);
         r.disputeDeadline = r.endTime + DISPUTE_WINDOW;
         _pullOBS(msg.sender, amount + fee);
-        // distribute fee
+        // 2% fee goes to juror pot for stakers (staker-jurors)
         totalFeesCollected += fee;
-        uint256 jurorPart = fee / 2;
-        uint256 stakerPart = fee - jurorPart;
-        jurorRewardPool += jurorPart;
-        if (totalStaked > 0 && stakerPart > 0) {
-            accRewardPerShare += (stakerPart * 1e18) / totalStaked;
-        } else {
-            jurorRewardPool += stakerPart;
-        }
+        jurorRewardPool += fee;
         _pushOBS(r.landlord, amount);
         emit RentPaid(rentalId, msg.sender, amount, r.periodsPaid);
-        emit FeeCollected(rentalId, fee, jurorPart, stakerPart);
+        emit FeeCollected(rentalId, fee, fee, 0);
     }
 
     /// @notice Either party can approve deposit release. If both approve and no dispute, deposit returns to tenant.
