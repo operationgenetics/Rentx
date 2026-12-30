@@ -79,6 +79,12 @@ contract RentX {
         address[] jurors;
     }
 
+    struct Evidence {
+        address submitter;
+        string ipfsCid;
+        uint256 timestamp;
+    }
+
     // ---------------------------------------------------------------------
     // Storage
     // ---------------------------------------------------------------------
@@ -91,6 +97,7 @@ contract RentX {
     mapping(uint256 => mapping(address => bool)) public isJuror;
     mapping(uint256 => mapping(address => bool)) public hasVoted;
     mapping(uint256 => mapping(address => bool)) public jurorVoteForTenant; // true=tenant, false=landlord
+    mapping(uint256 => Evidence[]) private _evidence; // rentalId => evidence
 
     // Lockbox code is PUBLIC on-chain. Landlord can rotate it.
     mapping(uint256 => string) public lockboxCode; // listingId => code
@@ -132,6 +139,7 @@ contract RentX {
     event JurorAssigned(uint256 indexed rentalId, address indexed juror);
     event JurorVoted(uint256 indexed rentalId, address indexed juror, bool forTenant);
     event DisputeResolved(uint256 indexed rentalId, bool tenantWon, uint256 toTenant, uint256 toLandlord);
+    event EvidenceSubmitted(uint256 indexed rentalId, address indexed submitter, string ipfsCid);
     event Staked(address indexed user, uint256 amount);
     event Unstaked(address indexed user, uint256 amount);
     event RewardsClaimed(address indexed user, uint256 amount);
@@ -553,6 +561,25 @@ contract RentX {
 
     function getDisputeJurors(uint256 rentalId) external view returns (address[] memory) {
         return disputes[rentalId].jurors;
+    }
+
+    /// @notice Tenant or landlord submits IPFS CID evidence (photos/docs) for a dispute.
+    function submitEvidence(uint256 rentalId, string calldata ipfsCid) external {
+        Rental storage r = rentals[rentalId];
+        if (r.listingId == 0) revert NotFound();
+        if (msg.sender != r.landlord && msg.sender != r.tenant) revert NotParty();
+        if (bytes(ipfsCid).length == 0 || bytes(ipfsCid).length > 128) revert InvalidAmount();
+        _evidence[rentalId].push(Evidence({ submitter: msg.sender, ipfsCid: ipfsCid, timestamp: block.timestamp }));
+        emit EvidenceSubmitted(rentalId, msg.sender, ipfsCid);
+    }
+
+    function evidenceCount(uint256 rentalId) external view returns (uint256) {
+        return _evidence[rentalId].length;
+    }
+
+    function getEvidence(uint256 rentalId, uint256 index) external view returns (address submitter, string memory ipfsCid, uint256 timestamp) {
+        Evidence storage e = _evidence[rentalId][index];
+        return (e.submitter, e.ipfsCid, e.timestamp);
     }
 
     // ---------------------------------------------------------------------
