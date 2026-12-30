@@ -12,8 +12,6 @@ interface ILoanCredit {
 }
 
 interface IWotsVerifier {
-    // Generic verifier interface (WOTS+ verifier). Implementations may differ;
-    // this keeps RentX able to require a PQC proof for actions.
     function verify(bytes32 messageHash, bytes calldata signature, bytes32 publicKeyHash) external view returns (bool);
 }
 
@@ -22,6 +20,13 @@ interface IWotsVerifier {
 ///         PQC WOTS+ action verification, and decentralized juror dispute resolution.
 /// @dev Lockbox codes are stored on-chain (PUBLIC). Use a disposable/rotating code.
 contract RentX {
+    uint256 private _locked = 1;
+    modifier nonReentrant() {
+        require(_locked == 1, "REENTRANCY");
+        _locked = 2;
+        _;
+        _locked = 1;
+    }
     // ---------------------------------------------------------------------
     // Constants / wiring (Arbitrum One)
     // ---------------------------------------------------------------------
@@ -114,12 +119,10 @@ contract RentX {
     mapping(address => bool) public jurorActive;
     address[] public jurorPool;
 
-    // Staking (OBS) to fund juror rewards / earn variable APR from rent fees
+    // Staking (OBS) to qualify as juror and back the juror pot
     uint256 public totalStaked;
     mapping(address => uint256) public stakedBalance;
-    uint256 public accRewardPerShare; // scaled by 1e18
-    mapping(address => uint256) public rewardDebt;
-    uint256 public jurorRewardPool; // OBS available for juror rewards
+    uint256 public jurorRewardPool; // OBS available for juror rewards (2% rent fees)
     uint256 public totalFeesCollected;
 
     // ---------------------------------------------------------------------
@@ -146,7 +149,6 @@ contract RentX {
     event EvidenceSubmitted(uint256 indexed rentalId, address indexed submitter, string ipfsCid);
     event Staked(address indexed user, uint256 amount);
     event Unstaked(address indexed user, uint256 amount);
-    event RewardsClaimed(address indexed user, uint256 amount);
     event FeeCollected(uint256 indexed rentalId, uint256 amount, uint256 jurorPoolAmount, uint256 stakerAmount);
 
     // ---------------------------------------------------------------------
@@ -172,22 +174,46 @@ contract RentX {
     // PQC helpers
     // ---------------------------------------------------------------------
     function registerPqcKey(bytes32 keyHash) external {
-        require(keyHash != bytes32(0), "keyHash=0");
-        pqcKeyHash[msg.sender] = keyHash;
+        pqcKeyHash[msg.sender] = keyHash; // bytes32(0) clears key
         emit PqcKeyRegistered(msg.sender, keyHash);
     }
 
     /// @notice Optional PQC action check. If user has no pqcKeyHash, this is a no-op.
     /// @dev Message binds action + user + nonce + contract/chain to prevent replay.
+    ///      Verification is best-effort against the configured verifier interface.
     function _verifyPqcAction(address user, string memory action, bytes calldata pqcSignature) internal {
         bytes32 keyHash = pqcKeyHash[user];
         if (keyHash == bytes32(0) || pqcSignature.length == 0) return; // optional
         uint256 nonce = pqcNonce[user]++;
         bytes32 msgHash = keccak256(abi.encodePacked("RentX", action, user, nonce, address(this), block.chainid));
-        // If verifier reverts/returns false, action is rejected.
         bool ok = false;
-        try WOTS_VERIFIER.verify(msgHash, pqcSignature, keyHash) returns (bool v) { ok = v; } catch { ok = false; }
+        // Try generic verify(bytes32,bytes,bytes32)->bool
+        try WOTS_VERIFIER.verify(msgHash, pqcSignature, keyHash) returns (bool v) { ok = v; } catch {
+            // Fallback: deployed Pqchots-style verifier 0x524575e3(uint256[],uint256,uint256[]) -> status (0 == OK)
+            // Signature is expected as abi.encode(uint256[] sig, uint256[] pk) when using this path.
+            if (pqcSignature.length > 0) {
+                try this._verifyPqchots(msgHash, pqcSignature) returns (bool v2) { ok = v2; } catch { ok = false; }
+            }
+        }
         require(ok, "PQC verify failed");
+    }
+
+    /// @dev External helper for try/catch decoding of pqcSignature.
+    function _verifyPqchots(bytes32 msgHash, bytes calldata pqcSignature) external view returns (bool) {
+        require(msg.sender == address(this), "self");
+        (uint256[] memory sigArr, uint256[] memory pkArr) = abi.decode(pqcSignature, (uint256[], uint256[]));
+        (bool success, bytes memory ret) = address(WOTS_VERIFIER).staticcall(abi.encodeWithSelector(bytes4(0x524575e3), sigArr, uint256(msgHash), pkArr));
+        if (success && ret.length >= 32) {
+            uint256 status = abi.decode(ret, (uint256));
+            return status == 0;
+        }
+        // try alternate arg order (pk, msg, sig) as some deployments differ
+        (success, ret) = address(WOTS_VERIFIER).staticcall(abi.encodeWithSelector(bytes4(0x524575e3), pkArr, uint256(msgHash), sigArr));
+        if (success && ret.length >= 32) {
+            uint256 status = abi.decode(ret, (uint256));
+            return status == 0;
+        }
+        return false;
     }
 
     // ---------------------------------------------------------------------
@@ -212,52 +238,38 @@ contract RentX {
     // ---------------------------------------------------------------------
     // Staking / fees / juror rewards
     // ---------------------------------------------------------------------
-    function pendingRewards(address user) public view returns (uint256) {
-        uint256 acc = accRewardPerShare;
-        uint256 accumulated = (stakedBalance[user] * acc) / 1e18;
-        if (accumulated < rewardDebt[user]) return 0;
-        return accumulated - rewardDebt[user];
-    }
-
-    /// @notice Rough variable APR estimate based on total fees collected vs current stake.
-    /// @dev 2% rent fee goes to juror pot for stakers (staker-jurors). Returns bps (10000 = 100%).
+    /// @notice Variable APR proxy (bps): total fees collected per total staked. Not time-windowed.
     function stakingAprBps() external view returns (uint256) {
         if (totalStaked == 0) return 0;
         return (totalFeesCollected * BPS) / totalStaked;
     }
 
-    function stakeOBS(uint256 amount) external {
-        if (amount < MIN_JUROR_STAKE && stakedBalance[msg.sender] == 0) revert InvalidAmount(); // min 100 OBS first stake
+    function stakeOBS(uint256 amount) external nonReentrant {
         if (amount == 0) revert InvalidAmount();
-        _harvest(msg.sender);
+        if (stakedBalance[msg.sender] == 0 && amount < MIN_JUROR_STAKE) revert InvalidAmount(); // min 100 OBS first stake
         _pullOBS(msg.sender, amount);
         stakedBalance[msg.sender] += amount;
         totalStaked += amount;
-        rewardDebt[msg.sender] = (stakedBalance[msg.sender] * accRewardPerShare) / 1e18;
+        // auto-activate as juror when staked enough
+        if (!jurorActive[msg.sender] && stakedBalance[msg.sender] >= MIN_JUROR_STAKE) {
+            jurorActive[msg.sender] = true;
+            jurorPool.push(msg.sender);
+            emit JurorJoined(msg.sender);
+        }
         emit Staked(msg.sender, amount);
     }
 
-    function unstakeOBS(uint256 amount) external {
+    function unstakeOBS(uint256 amount) external nonReentrant {
         if (amount == 0 || amount > stakedBalance[msg.sender]) revert InvalidAmount();
-        _harvest(msg.sender);
         stakedBalance[msg.sender] -= amount;
         totalStaked -= amount;
-        rewardDebt[msg.sender] = (stakedBalance[msg.sender] * accRewardPerShare) / 1e18;
+        // if below minimum, deactivate juror status (cannot join/vote disputes)
+        if (stakedBalance[msg.sender] < MIN_JUROR_STAKE && jurorActive[msg.sender]) {
+            jurorActive[msg.sender] = false;
+            emit JurorLeft(msg.sender);
+        }
         _pushOBS(msg.sender, amount);
         emit Unstaked(msg.sender, amount);
-    }
-
-    function claimRewards() external {
-        _harvest(msg.sender);
-        rewardDebt[msg.sender] = (stakedBalance[msg.sender] * accRewardPerShare) / 1e18;
-    }
-
-    function _harvest(address user) internal {
-        uint256 pending = pendingRewards(user);
-        if (pending == 0) return;
-        // pay from contract balance reserved for rewards (fees)
-        _pushOBS(user, pending);
-        emit RewardsClaimed(user, pending);
     }
 
     // ---------------------------------------------------------------------
@@ -362,7 +374,7 @@ contract RentX {
     // ---------------------------------------------------------------------
     // Rentals / escrow
     // ---------------------------------------------------------------------
-    function startRental(uint256 listingId, uint256 periods, bytes calldata pqcSignature) external returns (uint256 rentalId) {
+    function startRental(uint256 listingId, uint256 periods, bytes calldata pqcSignature) external nonReentrant returns (uint256 rentalId) {
         Listing storage l = listings[listingId];
         if (l.landlord == address(0)) revert NotFound();
         if (!l.active) revert InvalidState();
@@ -405,7 +417,7 @@ contract RentX {
         emit FeeCollected(rentalId, fee, fee, 0);
     }
 
-    function payRent(uint256 rentalId, uint256 periods, bytes calldata pqcSignature) external {
+    function payRent(uint256 rentalId, uint256 periods, bytes calldata pqcSignature) external nonReentrant {
         Rental storage r = rentals[rentalId];
         if (r.status != Status.Active) revert InvalidState();
         if (msg.sender != r.tenant) revert NotTenant();
@@ -426,7 +438,7 @@ contract RentX {
     }
 
     /// @notice Either party can approve deposit release. If both approve and no dispute, deposit returns to tenant.
-    function approveDepositRelease(uint256 rentalId, bytes calldata pqcSignature) public {
+    function approveDepositRelease(uint256 rentalId, bytes calldata pqcSignature) public nonReentrant {
         Rental storage r = rentals[rentalId];
         if (r.status != Status.Active && r.status != Status.Completed) revert InvalidState();
         if (r.disputeOpened) revert InvalidState();
@@ -447,7 +459,7 @@ contract RentX {
     }
 
     /// @notice Landlord can release deposit to tenant unilaterally (no dispute).
-    function landlordReleaseDeposit(uint256 rentalId, bytes calldata pqcSignature) external {
+    function landlordReleaseDeposit(uint256 rentalId, bytes calldata pqcSignature) external nonReentrant {
         Rental storage r = rentals[rentalId];
         if (r.status != Status.Active && r.status != Status.Completed) revert InvalidState();
         if (r.disputeOpened) revert InvalidState();
@@ -469,7 +481,7 @@ contract RentX {
     // ---------------------------------------------------------------------
     // Disputes / decentralized jurors
     // ---------------------------------------------------------------------
-    function openDispute(uint256 rentalId, bytes calldata pqcSignature) external {
+    function openDispute(uint256 rentalId, bytes calldata pqcSignature) external nonReentrant {
         Rental storage r = rentals[rentalId];
         if (r.status != Status.Active && r.status != Status.Completed) revert InvalidState();
         if (msg.sender != r.landlord && msg.sender != r.tenant) revert NotParty();
@@ -526,13 +538,13 @@ contract RentX {
     }
 
     /// @notice Finalize dispute after vote deadline. Majority wins. Tie splits deposit.
-    function resolveDispute(uint256 rentalId) external {
+    /// If not enough jurors/votes, default is tenant refund (prevents landlord inaction deadlock).
+    function resolveDispute(uint256 rentalId) external nonReentrant {
         Rental storage r = rentals[rentalId];
         Dispute storage d = disputes[rentalId];
         if (r.status != Status.Disputed) revert InvalidState();
         if (d.resolved) revert InvalidState();
         if (block.timestamp <= d.voteDeadline) revert VoteNotEnded();
-        if (d.jurors.length < MIN_JURORS) revert BadJurorCount();
 
         d.resolved = true;
         r.status = Status.Resolved;
@@ -541,8 +553,13 @@ contract RentX {
         uint256 toTenant;
         uint256 toLandlord;
         bool tenantWon = false;
+        uint256 voterCount = d.votesForTenant + d.votesForLandlord;
 
-        if (d.votesForTenant > d.votesForLandlord) {
+        if (d.jurors.length < MIN_JURORS || voterCount == 0) {
+            // No quorum / no votes: default refund tenant to avoid stuck funds.
+            tenantWon = true;
+            toTenant = deposit;
+        } else if (d.votesForTenant > d.votesForLandlord) {
             tenantWon = true;
             toTenant = deposit;
         } else if (d.votesForLandlord > d.votesForTenant) {
@@ -553,17 +570,15 @@ contract RentX {
             toLandlord = deposit - toTenant;
         }
 
-        if (toTenant > 0) _pushOBS(r.tenant, toTenant);
-        if (toLandlord > 0) _pushOBS(r.landlord, toLandlord);
-
-        // pay jurors who voted (from juror reward pool, funded by 2% rent fees/stakers)
-        uint256 voterCount = d.votesForTenant + d.votesForLandlord;
+        // pay jurors who voted (fixed 1 OBS per vote, capped by pool)
         if (voterCount > 0 && jurorRewardPool > 0) {
-            uint256 rewardPerJuror = jurorRewardPool / voterCount;
+            uint256 rewardPerJuror = JUROR_REWARD_PER_VOTE;
+            uint256 maxPerJuror = jurorRewardPool / voterCount;
+            if (rewardPerJuror > maxPerJuror) rewardPerJuror = maxPerJuror;
             if (rewardPerJuror > 0) {
                 for (uint256 i = 0; i < d.jurors.length; i++) {
                     address j = d.jurors[i];
-                    if (hasVoted[rentalId][j]) {
+                    if (hasVoted[rentalId][j] && jurorRewardPool >= rewardPerJuror) {
                         jurorRewardPool -= rewardPerJuror;
                         _pushOBS(j, rewardPerJuror);
                     }
@@ -571,7 +586,23 @@ contract RentX {
             }
         }
 
+        if (toTenant > 0) _pushOBS(r.tenant, toTenant);
+        if (toLandlord > 0) _pushOBS(r.landlord, toLandlord);
+
         emit DisputeResolved(rentalId, tenantWon, toTenant, toLandlord);
+    }
+
+    /// @notice Tenant can claim deposit after dispute window if no dispute was opened.
+    function claimDepositAfterTimeout(uint256 rentalId) external nonReentrant {
+        Rental storage r = rentals[rentalId];
+        if (msg.sender != r.tenant) revert NotTenant();
+        if (r.status != Status.Active && r.status != Status.Completed) revert InvalidState();
+        if (r.disputeOpened) revert InvalidState();
+        if (block.timestamp <= r.disputeDeadline) revert DisputeWindowActive();
+        r.status = Status.Resolved;
+        r.tenantRelease = true;
+        _pushOBS(r.tenant, r.deposit);
+        emit DepositReleased(rentalId, r.tenant, r.deposit);
     }
 
     function getDisputeJurors(uint256 rentalId) external view returns (address[] memory) {
