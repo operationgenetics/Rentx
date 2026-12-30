@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
+import "./ObscuraPQC.sol";
+
 interface IERC20 {
     function transfer(address to, uint256 amount) external returns (bool);
     function transferFrom(address from, address to, uint256 amount) external returns (bool);
@@ -180,40 +182,94 @@ contract RentX {
 
     /// @notice Optional PQC action check. If user has no pqcKeyHash, this is a no-op.
     /// @dev Message binds action + user + nonce + contract/chain to prevent replay.
-    ///      Verification is best-effort against the configured verifier interface.
+    ///      Supports: generic verifier verify(bytes32,bytes,bytes32)->bool,
+    ///      deployed Pqchots selector 0x524575e3 status-code verifier, and native ObscuraPQC.
     function _verifyPqcAction(address user, string memory action, bytes calldata pqcSignature) internal {
         bytes32 keyHash = pqcKeyHash[user];
         if (keyHash == bytes32(0) || pqcSignature.length == 0) return; // optional
         uint256 nonce = pqcNonce[user]++;
         bytes32 msgHash = keccak256(abi.encodePacked("RentX", action, user, nonce, address(this), block.chainid));
-        bool ok = false;
-        // Try generic verify(bytes32,bytes,bytes32)->bool
-        try WOTS_VERIFIER.verify(msgHash, pqcSignature, keyHash) returns (bool v) { ok = v; } catch {
-            // Fallback: deployed Pqchots-style verifier 0x524575e3(uint256[],uint256,uint256[]) -> status (0 == OK)
-            // Signature is expected as abi.encode(uint256[] sig, uint256[] pk) when using this path.
-            if (pqcSignature.length > 0) {
-                try this._verifyPqchots(msgHash, pqcSignature) returns (bool v2) { ok = v2; } catch { ok = false; }
-            }
-        }
+        bool ok = _verifyPqcSig(msgHash, pqcSignature, keyHash);
         require(ok, "PQC verify failed");
     }
 
-    /// @dev External helper for try/catch decoding of pqcSignature.
-    function _verifyPqchots(bytes32 msgHash, bytes calldata pqcSignature) external view returns (bool) {
-        require(msg.sender == address(this), "self");
-        (uint256[] memory sigArr, uint256[] memory pkArr) = abi.decode(pqcSignature, (uint256[], uint256[]));
-        (bool success, bytes memory ret) = address(WOTS_VERIFIER).staticcall(abi.encodeWithSelector(bytes4(0x524575e3), sigArr, uint256(msgHash), pkArr));
-        if (success && ret.length >= 32) {
-            uint256 status = abi.decode(ret, (uint256));
-            return status == 0;
+    function _verifyPqcSig(bytes32 msgHash, bytes calldata pqcSignature, bytes32 keyHash) internal view returns (bool) {
+        // 1) Native ObscuraPQC: abi.encode(bytes32[67] sig, bytes32 seed)
+        if (pqcSignature.length == 67 * 32 + 32) {
+            (bytes32[67] memory sig, bytes32 seed) = abi.decode(pqcSignature, (bytes32[67], bytes32));
+            if (ObscuraPQC.verify(msgHash, sig, seed, keyHash)) return true;
         }
-        // try alternate arg order (pk, msg, sig) as some deployments differ
-        (success, ret) = address(WOTS_VERIFIER).staticcall(abi.encodeWithSelector(bytes4(0x524575e3), pkArr, uint256(msgHash), sigArr));
-        if (success && ret.length >= 32) {
-            uint256 status = abi.decode(ret, (uint256));
-            return status == 0;
+        // 2) Native ObscuraPQC: abi.encode(bytes32[67] sig) with deterministic seed bound to keyHash
+        if (pqcSignature.length == 67 * 32) {
+            bytes32[67] memory sig = abi.decode(pqcSignature, (bytes32[67]));
+            bytes32 seed = keccak256(abi.encodePacked("RentX-seed", keyHash));
+            if (ObscuraPQC.verify(msgHash, sig, seed, keyHash)) return true;
         }
+
+        // 3) Generic external verifier: verify(bytes32,bytes,bytes32)->bool
+        (bool ok, bytes memory ret) = address(WOTS_VERIFIER).staticcall(
+            abi.encodeWithSignature("verify(bytes32,bytes,bytes32)", msgHash, pqcSignature, keyHash)
+        );
+        if (ok && ret.length >= 32 && abi.decode(ret, (uint256)) == 1) return true;
+
+        // 4) Deployed Pqchots-style verifier 0x524575e3(uint256[],uint256,uint256[]) -> status code (0=OK)
+        // pqcSignature = abi.encode(uint256[] sigArr, uint256[] pkArr)
+        try this._decodeAndVerifyPqchots(msgHash, pqcSignature, keyHash) returns (bool v2) {
+            if (v2) return true;
+        } catch {}
+
         return false;
+    }
+
+    /// @dev External self-call helper to safely attempt decode+verify.
+    function _decodeAndVerifyPqchots(bytes32 msgHash, bytes calldata pqcSignature, bytes32 keyHash) external view returns (bool) {
+        require(msg.sender == address(this), "self");
+        // Try (uint256[],uint256[])
+        try this.__decodeUintArrays(pqcSignature) returns (uint256[] memory sigArr, uint256[] memory pkArr) {
+            bytes memory pkBytes = _uint256ArrayToBytes(pkArr);
+            if (keccak256(pkBytes) == keyHash || keccak256(abi.encodePacked(pkArr)) == keyHash || keccak256(abi.encode(pkArr)) == keyHash) {
+                if (_callPqchots(sigArr, msgHash, pkArr)) return true;
+                if (_callPqchots(pkArr, msgHash, sigArr)) return true;
+            }
+        } catch {}
+        // Try (bytes,bytes)
+        try this.__decodeBytes2(pqcSignature) returns (bytes memory sigB, bytes memory pkB) {
+            if (pkB.length > 0 && (keccak256(pkB) == keyHash || keccak256(abi.encode(pkB)) == keyHash)) {
+                (bool s1, bytes memory r1) = address(WOTS_VERIFIER).staticcall(abi.encodeWithSelector(bytes4(0x524575e3), sigB, msgHash, pkB));
+                if (_isOkStatus(s1, r1)) return true;
+                (s1, r1) = address(WOTS_VERIFIER).staticcall(abi.encodeWithSelector(bytes4(0x524575e3), pkB, msgHash, sigB));
+                if (_isOkStatus(s1, r1)) return true;
+            }
+        } catch {}
+        return false;
+    }
+
+    function __decodeUintArrays(bytes calldata data) external pure returns (uint256[] memory a, uint256[] memory b) {
+        (a,b) = abi.decode(data, (uint256[], uint256[]));
+    }
+    function __decodeBytes2(bytes calldata data) external pure returns (bytes memory a, bytes memory b) {
+        (a,b) = abi.decode(data, (bytes, bytes));
+    }
+
+    function _callPqchots(uint256[] memory a, bytes32 msgHash, uint256[] memory b) internal view returns (bool) {
+        (bool success, bytes memory ret) = address(WOTS_VERIFIER).staticcall(
+            abi.encodeWithSelector(bytes4(0x524575e3), a, uint256(msgHash), b)
+        );
+        return _isOkStatus(success, ret);
+    }
+
+    function _isOkStatus(bool ok, bytes memory ret) internal pure returns (bool) {
+        return ok && ret.length >= 32 && abi.decode(ret, (uint256)) == 0;
+    }
+
+    function _uint256ArrayToBytes(uint256[] memory arr) internal pure returns (bytes memory out) {
+        out = new bytes(arr.length * 32);
+        for (uint256 i = 0; i < arr.length; i++) {
+            uint256 v = arr[i];
+            assembly ("memory-safe") {
+                mstore(add(add(out, 0x20), mul(i, 0x20)), v)
+            }
+        }
     }
 
     // ---------------------------------------------------------------------

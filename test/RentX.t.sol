@@ -145,3 +145,80 @@ contract RentXTest is Test {
         assertEq(uint(status), uint(RentX.Status.Resolved));
     }
 }
+
+contract MockPqchots {
+    // returns status 0 (OK) for any call to selector 0x524575e3
+    fallback(bytes calldata) external returns (bytes memory) {
+        if (msg.sig == bytes4(0x524575e3)) {
+            return abi.encode(uint256(0));
+        }
+        if (msg.sig == bytes4(0xdb8f57b3)) {
+            return abi.encode(true);
+        }
+        return abi.encode(uint256(1));
+    }
+}
+
+contract RentXPQCTest is Test {
+    RentX rx;
+    MockOBS obs;
+    MockLoan loan;
+    MockWots wots;
+    address landlord = address(0xA11CE);
+    address tenant = address(0xB0B);
+
+    function setUp() public {
+        obs = new MockOBS();
+        loan = new MockLoan();
+        wots = new MockWots();
+        vm.etch(0xD3D049BcD4db4203F6c632c6c87D4cE28AF0DD6c, address(obs).code);
+        vm.etch(0x546bEE1B2F384a1968f9928c47c13e56457F54Af, address(loan).code);
+        vm.etch(0x82D56641ed1ddac0B97DFCCe3f7f37dFcc3BB91A, address(wots).code);
+        MockWots(0x82D56641ed1ddac0B97DFCCe3f7f37dFcc3BB91A).setOk(true);
+        MockOBS(0xD3D049BcD4db4203F6c632c6c87D4cE28AF0DD6c).mint(tenant, 1_000_000e18);
+        MockLoan(0x546bEE1B2F384a1968f9928c47c13e56457F54Af).setScore(tenant, 700);
+        rx = new RentX();
+        vm.prank(tenant); MockOBS(0xD3D049BcD4db4203F6c632c6c87D4cE28AF0DD6c).approve(address(rx), type(uint256).max);
+    }
+
+    function _createListing() internal returns(uint256) {
+        string[] memory photos = new string[](0);
+        vm.prank(landlord);
+        return rx.createListing(100e18, 200e18, 0, "ipfs://meta", photos, false, "");
+    }
+
+    function test_pqc_genericVerify_passes() public {
+        uint256 id = _createListing();
+        vm.prank(tenant); rx.registerPqcKey(bytes32(uint256(123)));
+        vm.prank(tenant);
+        rx.startRental(id, 1, hex"deadbeef"); // MockWots returns true
+    }
+
+    function test_pqc_genericVerify_failsWhenVerifierRejects() public {
+        uint256 id = _createListing();
+        vm.prank(tenant); rx.registerPqcKey(bytes32(uint256(123)));
+        MockWots(0x82D56641ed1ddac0B97DFCCe3f7f37dFcc3BB91A).setOk(false);
+        vm.prank(tenant);
+        vm.expectRevert(bytes("PQC verify failed"));
+        rx.startRental(id, 1, hex"deadbeef");
+    }
+
+    function test_pqc_pqchotsSelectorFallback_passes() public {
+        // replace verifier with Pqchots-style mock
+        MockPqchots p = new MockPqchots();
+        vm.etch(0x82D56641ed1ddac0B97DFCCe3f7f37dFcc3BB91A, address(p).code);
+        uint256 id = _createListing();
+        vm.prank(tenant); rx.registerPqcKey(bytes32(uint256(123)));
+        // build pqcSignature as abi.encode(uint256[] sigArr, uint256[] pkArr) with pk hash matching
+        uint256[] memory sigArr = new uint256[](2);
+        sigArr[0]=1; sigArr[1]=2;
+        uint256[] memory pkArr = new uint256[](2);
+        pkArr[0]=3; pkArr[1]=4;
+        // register key hash as keccak256 of raw bytes of pkArr (matches our binding)
+        bytes32 keyHash = keccak256(abi.encodePacked(pkArr));
+        vm.prank(tenant); rx.registerPqcKey(keyHash);
+        bytes memory sig = abi.encode(sigArr, pkArr);
+        vm.prank(tenant);
+        rx.startRental(id, 1, sig);
+    }
+}
