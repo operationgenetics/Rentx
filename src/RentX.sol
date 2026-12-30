@@ -384,6 +384,17 @@ contract RentX {
         emit ListingUpdated(listingId, l.active, rentPerPeriod, deposit, minCreditScore);
     }
 
+    /// @notice Landlord sets monthly rent amount in OBS (month-to-month).
+    function setMonthlyRentOBS(uint256 listingId, uint256 rentPerPeriodObs) external {
+        Listing storage l = listings[listingId];
+        if (l.landlord == address(0)) revert NotFound();
+        if (msg.sender != l.landlord) revert NotLandlord();
+        if (rentPerPeriodObs == 0) revert InvalidAmount();
+        l.rentPerPeriod = rentPerPeriodObs;
+        l.periodSeconds = MONTH_SECONDS;
+        emit ListingUpdated(listingId, l.active, rentPerPeriodObs, l.deposit, l.minCreditScore);
+    }
+
     /// @notice Landlord sets/rotates lockbox code. WARNING: on-chain data is public.
     function setLockboxCode(uint256 listingId, bool enabled, string calldata code) external {
         Listing storage l = listings[listingId];

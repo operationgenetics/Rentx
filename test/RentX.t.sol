@@ -222,3 +222,84 @@ contract RentXPQCTest is Test {
         rx.startRental(id, 1, sig);
     }
 }
+
+contract RentXJurorDepositTest is Test {
+    RentX rx;
+    MockOBS obs;
+    MockLoan loan;
+    MockWots wots;
+
+    address landlord = address(0xA11CE);
+    address tenant = address(0xB0B);
+    address j1 = address(0xB1);
+    address j2 = address(0xB2);
+    address j3 = address(0xB3);
+
+    function setUp() public {
+        obs = new MockOBS();
+        loan = new MockLoan();
+        wots = new MockWots();
+        vm.etch(0xD3D049BcD4db4203F6c632c6c87D4cE28AF0DD6c, address(obs).code);
+        vm.etch(0x546bEE1B2F384a1968f9928c47c13e56457F54Af, address(loan).code);
+        vm.etch(0x82D56641ed1ddac0B97DFCCe3f7f37dFcc3BB91A, address(wots).code);
+        MockOBS(0xD3D049BcD4db4203F6c632c6c87D4cE28AF0DD6c).mint(tenant, 1_000_000e18);
+        MockOBS(0xD3D049BcD4db4203F6c632c6c87D4cE28AF0DD6c).mint(j1, 1_000e18);
+        MockOBS(0xD3D049BcD4db4203F6c632c6c87D4cE28AF0DD6c).mint(j2, 1_000e18);
+        MockOBS(0xD3D049BcD4db4203F6c632c6c87D4cE28AF0DD6c).mint(j3, 1_000e18);
+        MockLoan(0x546bEE1B2F384a1968f9928c47c13e56457F54Af).setScore(tenant, 700);
+        rx = new RentX();
+        vm.prank(tenant); MockOBS(0xD3D049BcD4db4203F6c632c6c87D4cE28AF0DD6c).approve(address(rx), type(uint256).max);
+        vm.prank(j1); MockOBS(0xD3D049BcD4db4203F6c632c6c87D4cE28AF0DD6c).approve(address(rx), type(uint256).max);
+        vm.prank(j2); MockOBS(0xD3D049BcD4db4203F6c632c6c87D4cE28AF0DD6c).approve(address(rx), type(uint256).max);
+        vm.prank(j3); MockOBS(0xD3D049BcD4db4203F6c632c6c87D4cE28AF0DD6c).approve(address(rx), type(uint256).max);
+    }
+
+    function _createListing() internal returns(uint256) {
+        string[] memory photos = new string[](0);
+        vm.prank(landlord);
+        return rx.createListing(100e18, 200e18, 0, "ipfs://meta", photos, false, "");
+    }
+
+    function test_landlordCanSetMonthlyRentOBS() public {
+        uint256 id = _createListing();
+        vm.prank(landlord);
+        rx.setMonthlyRentOBS(id, 150e18);
+        (,uint256 rent,,uint256 period,,,) = rx.listings(id);
+        assertEq(rent, 150e18);
+        assertEq(period, 30 days);
+    }
+
+    function test_depositEscrowAndRelease() public {
+        uint256 id = _createListing();
+        vm.prank(tenant); uint256 rid = rx.startRental(id, 1, "");
+        // deposit held by contract (rent+fee sent out, deposit stays)
+        assertEq(MockOBS(0xD3D049BcD4db4203F6c632c6c87D4cE28AF0DD6c).balanceOf(address(rx)), 200e18 + 2e18); // deposit + fee in pot
+        vm.prank(landlord); rx.landlordReleaseDeposit(rid, "");
+        (,,,,,,,,RentX.Status status,,,,) = rx.rentals(rid);
+        assertEq(uint(status), uint(RentX.Status.Resolved));
+        assertEq(MockOBS(0xD3D049BcD4db4203F6c632c6c87D4cE28AF0DD6c).balanceOf(tenant), 1_000_000e18 - 302e18 + 200e18);
+    }
+
+    function test_jurorsMustStake100AndCanVote() public {
+        uint256 id = _createListing();
+        vm.prank(tenant); uint256 rid = rx.startRental(id, 1, "");
+        vm.prank(j1); vm.expectRevert(); rx.joinJurorPool(); // no stake
+        vm.prank(j1); rx.stakeOBS(100e18);
+        vm.prank(j2); rx.stakeOBS(100e18);
+        vm.prank(j3); rx.stakeOBS(100e18);
+        assertTrue(rx.jurorActive(j1));
+        vm.prank(tenant); rx.openDispute(rid, "");
+        vm.prank(j1); rx.joinDisputeAsJuror(rid);
+        vm.prank(j2); rx.joinDisputeAsJuror(rid);
+        vm.prank(j3); rx.joinDisputeAsJuror(rid);
+        vm.prank(j1); rx.voteOnDispute(rid, false, ""); // landlord wins
+        vm.prank(j2); rx.voteOnDispute(rid, false, "");
+        vm.prank(j3); rx.voteOnDispute(rid, true, "");
+        vm.warp(block.timestamp + 3 days + 1);
+        rx.resolveDispute(rid);
+        (,,,,,,,,RentX.Status status,,,,) = rx.rentals(rid);
+        assertEq(uint(status), uint(RentX.Status.Resolved));
+        // landlord got deposit
+        assertEq(MockOBS(0xD3D049BcD4db4203F6c632c6c87D4cE28AF0DD6c).balanceOf(landlord), 100e18 + 200e18);
+    }
+}
