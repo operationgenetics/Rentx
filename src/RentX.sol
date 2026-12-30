@@ -36,6 +36,7 @@ contract RentX {
     uint256 public constant VOTE_WINDOW = 3 days;
     uint256 public constant FEE_BPS = 200; // 2% monthly rent fee
     uint256 public constant JUROR_REWARD_PER_VOTE = 1e18; // 1 OBS per juror vote (from fee pool)
+    uint256 public constant MIN_JUROR_STAKE = 100e18; // 100 OBS minimum to stake/be juror
 
     // ---------------------------------------------------------------------
     // Types
@@ -190,7 +191,7 @@ contract RentX {
     // Juror pool
     // ---------------------------------------------------------------------
     function joinJurorPool() external {
-        if (stakedBalance[msg.sender] == 0) revert NotJuror(); // must stake OBS to be a juror
+        if (stakedBalance[msg.sender] < MIN_JUROR_STAKE) revert NotJuror(); // must stake >=100 OBS to be a juror
         if (jurorActive[msg.sender]) revert AlreadySet();
         jurorActive[msg.sender] = true;
         jurorPool.push(msg.sender);
@@ -226,6 +227,7 @@ contract RentX {
     }
 
     function stakeOBS(uint256 amount) external {
+        if (amount < MIN_JUROR_STAKE && stakedBalance[msg.sender] == 0) revert InvalidAmount(); // min 100 OBS first stake
         if (amount == 0) revert InvalidAmount();
         _harvest(msg.sender);
         _pullOBS(msg.sender, amount);
@@ -483,7 +485,7 @@ contract RentX {
         Rental storage r = rentals[rentalId];
         Dispute storage d = disputes[rentalId];
         if (r.status != Status.Disputed) revert InvalidState();
-        if (stakedBalance[msg.sender] == 0) revert NotJuror(); // only OBS stakers can be jurors
+        if (stakedBalance[msg.sender] < MIN_JUROR_STAKE) revert NotJuror(); // only >=100 OBS stakers can be jurors
         if (!jurorActive[msg.sender]) revert NotJuror();
         if (msg.sender == r.landlord || msg.sender == r.tenant) revert NotJuror();
         if (isJuror[rentalId][msg.sender]) revert AlreadySet();
@@ -500,7 +502,7 @@ contract RentX {
         Rental storage r = rentals[rentalId];
         Dispute storage d = disputes[rentalId];
         if (r.status != Status.Disputed) revert InvalidState();
-        if (stakedBalance[msg.sender] == 0) revert NotJuror(); // only OBS stakers can vote
+        if (stakedBalance[msg.sender] < MIN_JUROR_STAKE) revert NotJuror(); // only >=100 OBS stakers can vote
         if (!isJuror[rentalId][msg.sender]) revert NotJuror();
         if (hasVoted[rentalId][msg.sender]) revert AlreadyVoted();
         if (block.timestamp > d.voteDeadline) revert InvalidState();
