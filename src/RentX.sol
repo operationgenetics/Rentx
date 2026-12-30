@@ -34,6 +34,8 @@ contract RentX {
     uint256 public constant MAX_JURORS = 11;
     uint256 public constant DISPUTE_WINDOW = 7 days;
     uint256 public constant VOTE_WINDOW = 3 days;
+    uint256 public constant FEE_BPS = 200; // 2% monthly rent fee
+    uint256 public constant JUROR_REWARD_PER_VOTE = 1e18; // 1 OBS per juror vote (from fee pool)
 
     // ---------------------------------------------------------------------
     // Types
@@ -102,6 +104,14 @@ contract RentX {
     mapping(address => bool) public jurorActive;
     address[] public jurorPool;
 
+    // Staking (OBS) to fund juror rewards / earn variable APR from rent fees
+    uint256 public totalStaked;
+    mapping(address => uint256) public stakedBalance;
+    uint256 public accRewardPerShare; // scaled by 1e18
+    mapping(address => uint256) public rewardDebt;
+    uint256 public jurorRewardPool; // OBS available for juror rewards
+    uint256 public totalFeesCollected;
+
     // ---------------------------------------------------------------------
     // Events
     // ---------------------------------------------------------------------
@@ -122,6 +132,10 @@ contract RentX {
     event JurorAssigned(uint256 indexed rentalId, address indexed juror);
     event JurorVoted(uint256 indexed rentalId, address indexed juror, bool forTenant);
     event DisputeResolved(uint256 indexed rentalId, bool tenantWon, uint256 toTenant, uint256 toLandlord);
+    event Staked(address indexed user, uint256 amount);
+    event Unstaked(address indexed user, uint256 amount);
+    event RewardsClaimed(address indexed user, uint256 amount);
+    event FeeCollected(uint256 indexed rentalId, uint256 amount, uint256 jurorPoolAmount, uint256 stakerAmount);
 
     // ---------------------------------------------------------------------
     // Errors
@@ -181,6 +195,59 @@ contract RentX {
     }
 
     function jurorPoolLength() external view returns (uint256) { return jurorPool.length; }
+
+    // ---------------------------------------------------------------------
+    // Staking / fees / juror rewards
+    // ---------------------------------------------------------------------
+    function pendingRewards(address user) public view returns (uint256) {
+        uint256 acc = accRewardPerShare;
+        uint256 accumulated = (stakedBalance[user] * acc) / 1e18;
+        if (accumulated < rewardDebt[user]) return 0;
+        return accumulated - rewardDebt[user];
+    }
+
+    /// @notice Rough APR estimate based on total fees collected vs current stake.
+    /// @dev Variable: depends on rent volume and staked OBS. Returns bps (10000 = 100%).
+    function stakingAprBps() external view returns (uint256) {
+        if (totalStaked == 0) return 0;
+        // annualized naive estimate: (staker-share fees collected so far / totalStaked) * 10000
+        // In production you'd use time-windowed accounting.
+        uint256 stakerFees = totalFeesCollected / 2; // 50% to stakers
+        return (stakerFees * BPS) / totalStaked;
+    }
+
+    function stakeOBS(uint256 amount) external {
+        if (amount == 0) revert InvalidAmount();
+        _harvest(msg.sender);
+        _pullOBS(msg.sender, amount);
+        stakedBalance[msg.sender] += amount;
+        totalStaked += amount;
+        rewardDebt[msg.sender] = (stakedBalance[msg.sender] * accRewardPerShare) / 1e18;
+        emit Staked(msg.sender, amount);
+    }
+
+    function unstakeOBS(uint256 amount) external {
+        if (amount == 0 || amount > stakedBalance[msg.sender]) revert InvalidAmount();
+        _harvest(msg.sender);
+        stakedBalance[msg.sender] -= amount;
+        totalStaked -= amount;
+        rewardDebt[msg.sender] = (stakedBalance[msg.sender] * accRewardPerShare) / 1e18;
+        _pushOBS(msg.sender, amount);
+        emit Unstaked(msg.sender, amount);
+    }
+
+    function claimRewards() external {
+        _harvest(msg.sender);
+        rewardDebt[msg.sender] = (stakedBalance[msg.sender] * accRewardPerShare) / 1e18;
+    }
+
+    function _harvest(address user) internal {
+        uint256 pending = pendingRewards(user);
+        if (pending == 0) return;
+        // pay from contract balance reserved for rewards (fees)
+        _pushOBS(user, pending);
+        emit RewardsClaimed(user, pending);
+    }
 
     // ---------------------------------------------------------------------
     // Listings
@@ -273,7 +340,8 @@ contract RentX {
         _verifyPqcAction(msg.sender, "startRental", pqcSignature);
 
         uint256 totalRent = l.rentPerPeriod * periods;
-        uint256 total = totalRent + l.deposit;
+        uint256 fee = (totalRent * FEE_BPS) / BPS; // 2% platform fee
+        uint256 total = totalRent + l.deposit + fee;
 
         rentalId = ++rentalCount;
         rentals[rentalId] = Rental({
@@ -293,8 +361,20 @@ contract RentX {
         });
 
         _pullOBS(msg.sender, total);
+        // distribute fee: 50% juror pool, 50% staker rewards
+        totalFeesCollected += fee;
+        uint256 jurorPart = fee / 2;
+        uint256 stakerPart = fee - jurorPart;
+        jurorRewardPool += jurorPart;
+        if (totalStaked > 0 && stakerPart > 0) {
+            accRewardPerShare += (stakerPart * 1e18) / totalStaked;
+        } else {
+            jurorRewardPool += stakerPart;
+        }
+        _pushOBS(l.landlord, totalRent);
         emit RentalStarted(rentalId, listingId, msg.sender, block.timestamp, rentals[rentalId].endTime, l.deposit);
         emit RentPaid(rentalId, msg.sender, totalRent, periods);
+        emit FeeCollected(rentalId, fee, jurorPart, stakerPart);
     }
 
     function payRent(uint256 rentalId, uint256 periods, bytes calldata pqcSignature) external {
@@ -304,12 +384,24 @@ contract RentX {
         if (periods == 0) revert InvalidAmount();
         _verifyPqcAction(msg.sender, "payRent", pqcSignature);
         uint256 amount = r.rentPerPeriod * periods;
+        uint256 fee = (amount * FEE_BPS) / BPS;
         r.periodsPaid += periods;
         r.endTime += (listings[r.listingId].periodSeconds * periods);
         r.disputeDeadline = r.endTime + DISPUTE_WINDOW;
-        _pullOBS(msg.sender, amount);
+        _pullOBS(msg.sender, amount + fee);
+        // distribute fee
+        totalFeesCollected += fee;
+        uint256 jurorPart = fee / 2;
+        uint256 stakerPart = fee - jurorPart;
+        jurorRewardPool += jurorPart;
+        if (totalStaked > 0 && stakerPart > 0) {
+            accRewardPerShare += (stakerPart * 1e18) / totalStaked;
+        } else {
+            jurorRewardPool += stakerPart;
+        }
         _pushOBS(r.landlord, amount);
         emit RentPaid(rentalId, msg.sender, amount, r.periodsPaid);
+        emit FeeCollected(rentalId, fee, jurorPart, stakerPart);
     }
 
     /// @notice Either party can approve deposit release. If both approve and no dispute, deposit returns to tenant.
@@ -440,6 +532,21 @@ contract RentX {
 
         if (toTenant > 0) _pushOBS(r.tenant, toTenant);
         if (toLandlord > 0) _pushOBS(r.landlord, toLandlord);
+
+        // pay jurors who voted (from juror reward pool, funded by 2% rent fees/stakers)
+        uint256 voterCount = d.votesForTenant + d.votesForLandlord;
+        if (voterCount > 0 && jurorRewardPool > 0) {
+            uint256 rewardPerJuror = jurorRewardPool / voterCount;
+            if (rewardPerJuror > 0) {
+                for (uint256 i = 0; i < d.jurors.length; i++) {
+                    address j = d.jurors[i];
+                    if (hasVoted[rentalId][j]) {
+                        jurorRewardPool -= rewardPerJuror;
+                        _pushOBS(j, rewardPerJuror);
+                    }
+                }
+            }
+        }
 
         emit DisputeResolved(rentalId, tenantWon, toTenant, toLandlord);
     }
