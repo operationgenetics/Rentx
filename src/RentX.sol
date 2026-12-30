@@ -34,6 +34,7 @@ contract RentX {
     uint256 public constant MAX_JURORS = 11;
     uint256 public constant DISPUTE_WINDOW = 7 days;
     uint256 public constant VOTE_WINDOW = 3 days;
+    uint256 public constant MONTH_SECONDS = 30 days; // month-to-month only
     uint256 public constant FEE_BPS = 200; // 2% monthly rent fee
     uint256 public constant JUROR_REWARD_PER_VOTE = 1e18; // 1 OBS per juror vote (from fee pool)
     uint256 public constant MIN_JUROR_STAKE = 100e18; // 100 OBS minimum to stake/be juror
@@ -95,6 +96,7 @@ contract RentX {
     mapping(uint256 => Listing) public listings;
     mapping(uint256 => Rental) public rentals;
     mapping(uint256 => Dispute) public disputes;
+    mapping(uint256 => string[]) private _listingPhotos; // listingId => IPFS CIDs
     mapping(uint256 => mapping(address => bool)) public isJuror;
     mapping(uint256 => mapping(address => bool)) public hasVoted;
     mapping(uint256 => mapping(address => bool)) public jurorVoteForTenant; // true=tenant, false=landlord
@@ -130,6 +132,7 @@ contract RentX {
     event ListingCreated(uint256 indexed listingId, address indexed landlord, uint256 rentPerPeriod, uint256 deposit, uint256 minCreditScore);
     event ListingUpdated(uint256 indexed listingId, bool active, uint256 rentPerPeriod, uint256 deposit, uint256 minCreditScore);
     event LockboxSet(uint256 indexed listingId, bool enabled);
+    event ListingPhotoAdded(uint256 indexed listingId, string ipfsCid);
 
     event RentalStarted(uint256 indexed rentalId, uint256 indexed listingId, address indexed tenant, uint256 startTime, uint256 endTime, uint256 deposit);
     event RentPaid(uint256 indexed rentalId, address indexed tenant, uint256 amount, uint256 periodsPaid);
@@ -263,23 +266,28 @@ contract RentX {
     function createListing(
         uint256 rentPerPeriod,
         uint256 deposit,
-        uint256 periodSeconds,
         uint256 minCreditScore,
         string calldata metadataURI,
+        string[] calldata photoCids,
         bool enableLockbox,
         string calldata initialLockboxCode
     ) external returns (uint256 listingId) {
-        if (rentPerPeriod == 0 || deposit == 0 || periodSeconds == 0) revert InvalidAmount();
+        if (rentPerPeriod == 0 || deposit == 0) revert InvalidAmount();
         listingId = ++listingCount;
         listings[listingId] = Listing({
             landlord: msg.sender,
             rentPerPeriod: rentPerPeriod,
             deposit: deposit,
-            periodSeconds: periodSeconds,
+            periodSeconds: MONTH_SECONDS, // month-to-month only
             minCreditScore: minCreditScore,
             active: true,
             metadataURI: metadataURI
         });
+        for (uint256 i = 0; i < photoCids.length; i++) {
+            if (bytes(photoCids[i]).length == 0 || bytes(photoCids[i]).length > 128) revert InvalidAmount();
+            _listingPhotos[listingId].push(photoCids[i]);
+            emit ListingPhotoAdded(listingId, photoCids[i]);
+        }
         if (enableLockbox) {
             lockboxEnabled[listingId] = true;
             lockboxCode[listingId] = initialLockboxCode; // PUBLIC on-chain
@@ -304,6 +312,7 @@ contract RentX {
         l.rentPerPeriod = rentPerPeriod;
         l.deposit = deposit;
         l.minCreditScore = minCreditScore;
+        l.periodSeconds = MONTH_SECONDS; // month-to-month only
         emit ListingUpdated(listingId, l.active, rentPerPeriod, deposit, minCreditScore);
     }
 
@@ -315,6 +324,24 @@ contract RentX {
         lockboxEnabled[listingId] = enabled;
         lockboxCode[listingId] = code;
         emit LockboxSet(listingId, enabled);
+    }
+
+    /// @notice Landlord adds IPFS CID photo for a property listing (live on-chain).
+    function addListingPhoto(uint256 listingId, string calldata ipfsCid) external {
+        Listing storage l = listings[listingId];
+        if (l.landlord == address(0)) revert NotFound();
+        if (msg.sender != l.landlord) revert NotLandlord();
+        if (bytes(ipfsCid).length == 0 || bytes(ipfsCid).length > 128) revert InvalidAmount();
+        _listingPhotos[listingId].push(ipfsCid);
+        emit ListingPhotoAdded(listingId, ipfsCid);
+    }
+
+    function listingPhotoCount(uint256 listingId) external view returns (uint256) {
+        return _listingPhotos[listingId].length;
+    }
+
+    function getListingPhoto(uint256 listingId, uint256 index) external view returns (string memory) {
+        return _listingPhotos[listingId][index];
     }
 
     // ---------------------------------------------------------------------
