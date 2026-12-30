@@ -190,6 +190,7 @@ contract RentX {
     // Juror pool
     // ---------------------------------------------------------------------
     function joinJurorPool() external {
+        if (stakedBalance[msg.sender] == 0) revert NotJuror(); // must stake OBS to be a juror
         if (jurorActive[msg.sender]) revert AlreadySet();
         jurorActive[msg.sender] = true;
         jurorPool.push(msg.sender);
@@ -482,6 +483,7 @@ contract RentX {
         Rental storage r = rentals[rentalId];
         Dispute storage d = disputes[rentalId];
         if (r.status != Status.Disputed) revert InvalidState();
+        if (stakedBalance[msg.sender] == 0) revert NotJuror(); // only OBS stakers can be jurors
         if (!jurorActive[msg.sender]) revert NotJuror();
         if (msg.sender == r.landlord || msg.sender == r.tenant) revert NotJuror();
         if (isJuror[rentalId][msg.sender]) revert AlreadySet();
@@ -498,6 +500,7 @@ contract RentX {
         Rental storage r = rentals[rentalId];
         Dispute storage d = disputes[rentalId];
         if (r.status != Status.Disputed) revert InvalidState();
+        if (stakedBalance[msg.sender] == 0) revert NotJuror(); // only OBS stakers can vote
         if (!isJuror[rentalId][msg.sender]) revert NotJuror();
         if (hasVoted[rentalId][msg.sender]) revert AlreadyVoted();
         if (block.timestamp > d.voteDeadline) revert InvalidState();
